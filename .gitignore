@@ -1,0 +1,12 @@
+# Never commit camera firmware, flash images or anything read from a camera
+*.bin
+*.BIN
+*.nand
+*.img
+*.IMG
+*.ADJ
+*.DAT
+*.DMP
+*.zip
+__pycache__/
+.DS_Store

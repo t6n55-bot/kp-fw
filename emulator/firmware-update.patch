@@ -1,0 +1,521 @@
+diff --git a/docs/fw-format.md b/docs/fw-format.md
+index d49a306..a8f7eae 100644
+--- a/docs/fw-format.md
++++ b/docs/fw-format.md
+@@ -25,7 +25,10 @@ GUI `0x405595e8` ("User Firmware Update Start!!") → `FirmwareUpdateService` lo
+ 3. Sub-CPU update ("udpating cpu fw...", `0x405f617c`): the decoded 128 KiB image goes over serial to the RX113 in 128 blocks of 1 KiB. Each block has an 8-bit byte sum that the RX echoes back; a mismatch is retried 3 times. The log line is "cpu fwup checksum com err".
+ 4. NAND write ("updating subcpu fw...", `0x405f5c08(obj, 0, 0)` → `0x405f5a98`):
+    - 128 chunks of 0x20000 bytes, taken **raw from file+0x200 up to 0x1000200**, go into NAND blocks 1..0xbe. Bad blocks are skipped.
+-   - Each block is verified by reading it back (`0x405342b4`).
++   - Each block is compared first (`0x405342b4`, called at `0x405f5a00`). Equal: no erase, no write. Else erase, write and
++     compare again (`0x405f59b4`). So an update only rewrites the blocks that differ (`tests/test_qemu_update.py`).
++   - Raw access is bracketed by `0x40357ffc` / `0x40357678`: they set controller register 0x230 (Denali "spare area skip
++     bytes") to 0 and put it back. A raw read without this comes out with the 2-byte shift of `docs/recovery-plan.md`.
+    - Block 0 keeps its boot parameters. They are replaced from header+0xc0 only in the factory path, when u16 0x26 != 0.
+    - The header itself is not written.
+ 5. Resources (`0x405f5698`): table entries (at most 128) whose name starts with `A` are written as files to the camera's file system. `B:` and `E:` (calibration) files are written only by the factory full update. Up to 3 tries.
+diff --git a/emu/targets/qemu.py b/emu/targets/qemu.py
+index fec478b..b36de25 100644
+--- a/emu/targets/qemu.py
++++ b/emu/targets/qemu.py
+@@ -35,6 +35,8 @@ AUDIO = ["-audiodev", f"{AUDIODEV},id=kp"]
+ 
+ 
+ def _die_with_parent():
++    if sys.platform != "linux":  # prctl is Linux-only (macOS: no parent-death signal)
++        return
+     import ctypes
+     ctypes.CDLL(None).prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL: QEMU never outlives its launcher, even after kill -9
+ 
+diff --git a/qemu/hw/arm/kp.c b/qemu/hw/arm/kp.c
+index e248f85..0ec701f 100644
+--- a/qemu/hw/arm/kp.c
++++ b/qemu/hw/arm/kp.c
+@@ -376,7 +376,7 @@ static void kp_init(MachineState *machine)
+     kp_hook(KP_CC_RING_WRITE, KP_CC, kp_cc_ring_wait, NULL);
+     kp_hook(KP_CC_RING_BYTE, KP_CC, kp_cc_log_stall_wait, NULL);
+     kp_hook(KP_DC_LOG_POLL, KP_DC, kp_dc_log_wait, NULL);
+-    kp_stub_nand_init();
++    kp_stub_nand_init(nandc);
+     kp_stub_flash_init(kp_flash);
+     if (machine->kernel_filename) {
+         g_autofree char *dir = g_path_get_dirname(machine->kernel_filename);
+diff --git a/qemu/hw/misc/kp-hook.h b/qemu/hw/misc/kp-hook.h
+index 6862c10..56ceab3 100644
+--- a/qemu/hw/misc/kp-hook.h
++++ b/qemu/hw/misc/kp-hook.h
+@@ -27,7 +27,7 @@ typedef bool KpHookFn(ARMCPU *cpu, void *opaque);
+ void kp_hook(uint32_t addr, unsigned cpus, KpHookFn *fn, void *opaque);
+ void kp_hooks_init(DeviceState *gic, DeviceState *exiu);
+ /* The stub files, kp-stub-<name>.c: each adds its hooks. */
+-void kp_stub_nand_init(void);
++void kp_stub_nand_init(DeviceState *nandc);  /* the raw NAND model behind the library calls */
+ void kp_stub_flash_init(const char *file);  /* file: the sector store kept between runs, or NULL */
+ void kp_stub_files_init(const char *firmware_dir, const char *sdcard);  /* the unpacked firmware: res/A, B, E; sdcard: host directory for C: or NULL */
+ void kp_stub_rx113_init(void);
+diff --git a/qemu/hw/misc/kp-nand.h b/qemu/hw/misc/kp-nand.h
+index 1a29f3f..d19c82d 100644
+--- a/qemu/hw/misc/kp-nand.h
++++ b/qemu/hw/misc/kp-nand.h
+@@ -20,6 +20,11 @@
+ DeviceState *kp_nandc_create(hwaddr base, uint32_t boot_pins);
+ /* Raw flash access: `count` pages from (block, page), data or spare areas; erased 0xff outside the chip. */
+ void kp_nandc_read(DeviceState *dev, uint32_t block, uint32_t page, uint32_t count, bool spare, uint8_t *out);
++/* True when a NAND file was given (kp-nandc.file): only then do the firmware's raw writes and erases reach the model. */
++bool kp_nandc_has_file(DeviceState *dev);
++/* Erase a block / program whole data pages, as the firmware's NAND library does. false: bad block or outside the chip. */
++bool kp_nandc_erase(DeviceState *dev, uint32_t block);
++bool kp_nandc_program(DeviceState *dev, uint32_t block, uint32_t page, uint32_t count, const uint8_t *data);
+ /* The glue block's reset register calls this (sets "reset done" if the model is active). */
+ void kp_nandc_reset_done(DeviceState *dev);
+ 
+diff --git a/qemu/hw/misc/kp-nandc.c b/qemu/hw/misc/kp-nandc.c
+index bc4a23f..67c93d4 100644
+--- a/qemu/hw/misc/kp-nandc.c
++++ b/qemu/hw/misc/kp-nandc.c
+@@ -139,6 +139,21 @@ static bool flash_program(KpNandcState *s, uint32_t block, uint32_t page, const
+     return true;
+ }
+ 
++bool kp_nandc_has_file(DeviceState *dev)
++{
++    return KP_NANDC(dev)->file != NULL;
++}
++
++bool kp_nandc_erase(DeviceState *dev, uint32_t block)
++{
++    return flash_erase(KP_NANDC(dev), block);
++}
++
++bool kp_nandc_program(DeviceState *dev, uint32_t block, uint32_t page, uint32_t count, const uint8_t *data)
++{
++    return flash_program(KP_NANDC(dev), block, page, data, count, false);
++}
++
+ /* --- the controller --- */
+ 
+ static void status(KpNandcState *s, uint32_t bits)
+diff --git a/qemu/hw/misc/kp-stub-nand.c b/qemu/hw/misc/kp-stub-nand.c
+index 81eaa5e..7801b8b 100644
+--- a/qemu/hw/misc/kp-stub-nand.c
++++ b/qemu/hw/misc/kp-stub-nand.c
+@@ -1,17 +1,25 @@
+ /*
+  * NAND flash controller library below CNandFlashDriver (port of emu/soc/stubs/nand.py).
+- * The raw read returns erased pages: no raw NAND image behind it yet.
++ * With a raw NAND file (-global kp-nandc.file=) the raw page read, page write and block erase work on it, so the
++ * firmware's own updater can run (tests/test_qemu_update.py). Without one the read returns erased pages and the
++ * writes only log. ECC, spare bytes and the skip-bytes setting (GET_MODE) are not modelled.
+  */
+ #include "qemu/osdep.h"
+ #include "kp-hook.h"
++#include "kp-nand.h"
+ 
+ #define GET_INFO 0x4062DB40   /* (out): geometry */
+ #define GET_MODE 0x4062DD38   /* (out): controller register 0x230 */
+ #define READ_RAW 0x4062D5F8   /* (block, page, count, buf) */
+-#define PAGE 2048
++#define WRITE_RAW 0x4062D710  /* (block, page, count, buf) */
++#define ERASE 0x4062D128      /* (block) */
++#define PAGE KP_NAND_PAGE
++#define FAILED ((uint32_t)-5) /* what the library returns when the chip reports a failed program */
++
++static DeviceState *nand;
+ 
+ static const uint32_t succeed[] = {  /* return 0 and do nothing; names in nand.py */
+-    0x4062D0C8, 0x4062D2D0, 0x4062DCD0, 0x4062DDA0,   /* 0x4062D128, 0x4062D710: lib_write below, which must run */
++    0x4062D0C8, 0x4062D2D0, 0x4062DCD0, 0x4062DDA0,   /* 0x4062D128, 0x4062D710: erase, write_raw below, which must run */
+     0x4062ECA0, 0x4062EB54, 0x4062EC18, 0x4062ED7C, 0x4062EE6C, 0x4062DE10,
+ };
+ 
+@@ -20,10 +28,38 @@ static bool ret0(ARMCPU *cpu, void *opaque)
+     return kp_return(cpu, 0);
+ }
+ 
+-static bool lib_write(ARMCPU *cpu, void *opaque)  /* raw page write, library erase: counted by tests, then as ret0 */
++/* The log lines are counted by tests. */
++static bool write_raw(ARMCPU *cpu, void *opaque)
+ {
+-    kp_log("nand lib: %s\n", (const char *)opaque);
+-    return kp_return(cpu, 0);
++    uint32_t block = kp_arg(cpu, 0), page = kp_arg(cpu, 1), count = kp_arg(cpu, 2);
++    bool ok = true;
++
++    if (kp_nandc_has_file(nand)) {
++        ok = count <= KP_NAND_PAGES;
++        if (ok) {
++            g_autofree uint8_t *data = g_malloc(count * PAGE);
++            kp_read(cpu, kp_arg(cpu, 3), data, count * PAGE);
++            ok = kp_nandc_program(nand, block, page, count, data);
++        }
++        kp_log("nand lib: raw page write block %u page %u count %u%s\n", block, page, count, ok ? "" : " FAILED");
++    } else {
++        kp_log("nand lib: raw page write\n");
++    }
++    return kp_return(cpu, ok ? 0 : FAILED);
++}
++
++static bool erase(ARMCPU *cpu, void *opaque)
++{
++    uint32_t block = kp_arg(cpu, 0);
++    bool ok = true;
++
++    if (kp_nandc_has_file(nand)) {
++        ok = kp_nandc_erase(nand, block);
++        kp_log("nand lib: erase block %u%s\n", block, ok ? "" : " FAILED");
++    } else {
++        kp_log("nand lib: erase\n");
++    }
++    return kp_return(cpu, ok ? 0 : FAILED);
+ }
+ 
+ static bool get_info(ARMCPU *cpu, void *opaque)
+@@ -43,23 +79,27 @@ static bool get_mode(ARMCPU *cpu, void *opaque)
+ 
+ static bool read_raw(ARMCPU *cpu, void *opaque)
+ {
+-    static uint8_t erased[PAGE];
++    uint8_t data[PAGE];
+     uint32_t buf = kp_arg(cpu, 3);
+ 
+-    memset(erased, 0xFF, PAGE);
++    memset(data, 0xFF, PAGE);
+     for (uint32_t i = 0; i < kp_arg(cpu, 2); i++) {
+-        kp_write(cpu, buf + i * PAGE, erased, PAGE);
++        if (kp_nandc_has_file(nand)) {
++            kp_nandc_read(nand, kp_arg(cpu, 0), kp_arg(cpu, 1) + i, 1, false, data);
++        }
++        kp_write(cpu, buf + i * PAGE, data, PAGE);
+     }
+     return kp_return(cpu, 0);
+ }
+ 
+-void kp_stub_nand_init(void)
++void kp_stub_nand_init(DeviceState *nandc)
+ {
++    nand = nandc;
+     for (int i = 0; i < ARRAY_SIZE(succeed); i++) {
+         kp_hook(succeed[i], KP_DC, ret0, NULL);
+     }
+-    kp_hook(0x4062D710, KP_DC, lib_write, (void *)"raw page write");
+-    kp_hook(0x4062D128, KP_DC, lib_write, (void *)"erase");
++    kp_hook(WRITE_RAW, KP_DC, write_raw, NULL);
++    kp_hook(ERASE, KP_DC, erase, NULL);
+     kp_hook(GET_INFO, KP_DC, get_info, NULL);
+     kp_hook(GET_MODE, KP_DC, get_mode, NULL);
+     kp_hook(READ_RAW, KP_DC, read_raw, NULL);
+diff --git a/qemu/hw/misc/kp-stub-rx113.c b/qemu/hw/misc/kp-stub-rx113.c
+index 104f275..a736c35 100644
+--- a/qemu/hw/misc/kp-stub-rx113.c
++++ b/qemu/hw/misc/kp-stub-rx113.c
+@@ -16,12 +16,19 @@
+ #include "qemu/osdep.h"
+ #include "qemu/timer.h"
+ #include "kp-hook.h"
++#include "kp-relc.h"
+ #include "kp-ui.h"
+ 
+ #define HANDSHAKE 0x4041B48C     /* CpuHandShakeService::HandShake(this) -> 0 ok, 1 timeout; result byte at this+0x2c */
+ #define TRANSACT 0x40378CC8      /* CpuCommunication::Transact(this, Packet *request, Packet *answer) -> 0 ok */
+ #define IS_SSHS_HIGH 0x4037922C  /* CpuCommunication::IsSshsHigh(this) */
+ #define BUILD_SWITCH_INFO 0x403753FC  /* DC SwitchService::BuildSwitchInfo: reads the CC's switch block */
++#define RECEIVE_BYTE 0x40378F64  /* CpuCommunication: receive one byte (this, 0, &byte) -> 0 ok; only the updater calls it */
++#define SEND_BLOCK 0x40379118    /* CpuCommunication: send (this, buf, len) -> 0 ok; only the updater calls it */
++#define RELC_DECODE 0x409782B4   /* RELC hardware decoder (this, packed, out) -> 1 ok; here for the RX113 image of an update */
++#define RELC_MAX 0x20000         /* the updater's buffers for the packed and the decoded image */
++#define UPDATE_ACK 0xF0
++#define UPDATE_BLOCKS 128        /* of 1 KiB: the RX113 image of a firmware update */
+ #define BLOCK_RX (0x41300020 + 12) /* switch block byte 12 = RX113 switch byte 0 (the CC copies it there) */
+ #define BUTTONS 0x64             /* disp, light, gps in switch byte 0, 0 = pressed */
+ #define UNSEEN_MAX_MS 3000       /* a DC that never reads (SD Writer, power cut) gets the release after this */
+@@ -234,6 +241,68 @@ static bool transact(ARMCPU *cpu, void *opaque)
+     return kp_return(cpu, 0);
+ }
+ 
++/*
++ * The RX113 side of a firmware update (FirmwareUpdateService 0x405f617c). Per 1 KiB block the DC receives a byte it
++ * ignores, sends the block, and receives 0xF0 and the 8-bit byte sum. The update lines (0x405f5e18, 0x405f5fcc) are
++ * not modelled. Assumption: how a real RX113 programs and starts the image is unknown; here it is only received, and
++ * the SHA-256 of 128 blocks is logged.
++ */
++static struct {
++    uint8_t sum;
++    int replies;        /* bytes still owed after a block: 2 = ack and sum, 1 = sum */
++    uint32_t blocks;
++    GChecksum *sha;
++} update;
++
++static bool update_send(ARMCPU *cpu, void *opaque)
++{
++    uint32_t len = MIN(kp_arg(cpu, 2), 0x10000);
++    g_autofree uint8_t *data = g_malloc(len);
++
++    kp_read(cpu, kp_arg(cpu, 1), data, len);
++    update.sum = 0;
++    for (uint32_t i = 0; i < len; i++) {
++        update.sum += data[i];
++    }
++    update.replies = 2;
++    if (!update.sha) {
++        update.sha = g_checksum_new(G_CHECKSUM_SHA256);
++    }
++    g_checksum_update(update.sha, data, len);
++    if (++update.blocks == UPDATE_BLOCKS) {
++        kp_log("rx113: update image received, %u blocks, sha256 %s\n", update.blocks, g_checksum_get_string(update.sha));
++        g_clear_pointer(&update.sha, g_checksum_free);
++        update.blocks = 0;
++    }
++    return kp_return(cpu, 0);
++}
++
++static bool relc_decode(ARMCPU *cpu, void *opaque)
++{
++    g_autofree uint8_t *packed = g_malloc(RELC_MAX);
++    uint8_t *out = NULL;
++    size_t len = 0;
++    const char *why = "longer than the buffer";
++    bool ok;
++
++    kp_read(cpu, kp_arg(cpu, 1), packed, RELC_MAX);
++    ok = !kp_relc_decode(packed, RELC_MAX, &out, &len, &why) && len <= RELC_MAX;
++    if (ok) {
++        kp_write(cpu, kp_arg(cpu, 2), out, len);
++    } else {
++        kp_log("relc: decode failed: %s\n", why);
++    }
++    free(out);
++    return kp_return(cpu, ok);
++}
++
++static bool update_receive(ARMCPU *cpu, void *opaque)
++{
++    kp_w8(cpu, kp_arg(cpu, 2), update.replies == 2 ? UPDATE_ACK : update.replies == 1 ? update.sum : 0);
++    update.replies -= update.replies > 0;
++    return kp_return(cpu, 0);
++}
++
+ static bool is_sshs_high(ARMCPU *cpu, void *opaque)
+ {
+     return kp_return(cpu, rx.queue.length || rx.parts.length);
+@@ -250,6 +319,9 @@ void kp_stub_rx113_init(void)
+     timer_mod(rx.dtoc, rx.start_ms + HS_DTOC2_MS);
+     kp_hook(HANDSHAKE, KP_DC, handshake, NULL);
+     kp_hook(TRANSACT, KP_DC, transact, NULL);
++    kp_hook(RECEIVE_BYTE, KP_DC, update_receive, NULL);
++    kp_hook(RELC_DECODE, KP_DC, relc_decode, NULL);
++    kp_hook(SEND_BLOCK, KP_DC, update_send, NULL);
+     kp_hook(IS_SSHS_HIGH, KP_DC, is_sshs_high, NULL);
+     kp_hook(BUILD_SWITCH_INFO, KP_DC, build_switch_info, NULL);
+ }
+diff --git a/tests/test_qemu_update.py b/tests/test_qemu_update.py
+new file mode 100644
+index 0000000..ea8d8cb
+--- /dev/null
++++ b/tests/test_qemu_update.py
+@@ -0,0 +1,206 @@
++"""QEMU: the firmware's own user update (MENU at power-on, Start, OK) on a raw NAND file, booted from that NAND.
++
++  tests/test_qemu_update.py [CASE...]    cases: noop patch bad-sum bad-block power-cut (default: all, side by side)
++
++Every case starts from a copy of a NAND that the updater itself wrote (the SD Writer's layout differs):
++- noop: stock over stock erases and writes no block, but still sends the RX113 image and rewrites the A: files;
++- patch: a file with one changed literal rewrites one block; the camera boots; stock over it restores every byte;
++- bad-sum: a file with a wrong word sum is refused before the first write;
++- bad-block: a chunk moves past a bad block and the camera boots;
++- power-cut: power lost after the erase of the patched block leaves a camera that does not boot.
++KP_UPDATE_FW=FILE uses that patched file in `patch` in place of the made-up one. ECC, spare bytes, the RX113's own
++flash and the A: partition format are not modelled (kp-stub-nand.c, kp-stub-rx113.c). Skips without a QEMU build.
++"""
++import hashlib
++import os
++import re
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++sys.path.insert(0, str(ROOT / "tests"))
++
++import backend  # noqa: E402
++from emu.kp.nand import PAGE, PAGES, NandFlash  # noqa: E402
++from emu.targets.qemu import QEMU, Session  # noqa: E402
++from tools import pfw  # noqa: E402
++
++BLOCKS, BLOCK = 256, PAGE * PAGES
++FOOTER_FIX = 0x120160C
++DONE = r"Resource Update (success|fail)|FirmwareData Invalid|error!"
++
++
++def fixed_sum(data):
++    data = bytearray(data)
++    struct.pack_into("<I", data, FOOTER_FIX, 0)
++    total = sum(struct.unpack(f"<{len(data) // 4}I", data)) & 0xFFFFFFFF
++    struct.pack_into("<I", data, FOOTER_FIX, -total & 0xFFFFFFFF)
++    return bytes(data)
++
++
++def patched(fw):
++    """The stock file with one letter of a log string changed inside a literal run: the stream keeps its shape."""
++    at = fw.index(b"Update Start", pfw.CODE_START)
++    data = bytearray(fw)
++    data[at] = ord("u")
++    old, new = (pfw.decompress(d, pfw.CODE_START)[0] for d in (fw, data))
++    assert len(old) == len(new) and b"update Start" in new and old != new
++    return fixed_sum(data)
++
++
++def blocks_of(path):
++    flash = NandFlash(str(path))
++    return [flash.read(b, 0, PAGES) for b in range(BLOCKS)]
++
++
++def args_for(nand, boot):
++    return ["-machine", "kp,boot-nand=on" if boot else "kp", "-global", f"kp-nandc.file={nand}", "-global", f"kp-nandc.blocks={BLOCKS}"]
++
++
++def update(tmp, nand, fw, stop=None, boot=True):
++    """Update from a card with `fw`; returns the log lines after OK. `stop`: cut the power at the first line matching it.
++    boot: start from the NAND; else the stock firmware is already in RAM."""
++    card = Path(tempfile.mkdtemp(dir=tmp))
++    (card / "FWDC232B.BIN").write_bytes(fw)
++    with Session(sdcard=card, args=args_for(nand, boot)) as q:
++        q.hold("menu")
++        assert q.wait(r"New Mode Id 168$", 15000), "no update screen: " + q.text()[-800:]
++        q.run(700)
++        q.hold("menu", False)
++        q.run(400)
++        at = len(q.log)
++        q.press("up", 120)     # Cancel is preselected
++        q.run(250)
++        q.press("ok", 120)
++        if stop:
++            assert q.wait(stop, 40000, skip=at, stub=True), "never reached: " + stop
++            q.proc.kill()
++        else:
++            assert q.wait(DONE, 40000, skip=at), "the update did not end: " + q.text()[-1500:]
++            q.run(1500)
++        return [line for _, line in q.log[at:]]
++
++
++def written(log):
++    """(erased blocks, written blocks) from the NAND library lines; no operation may have failed."""
++    assert not any("FAILED" in line for line in log if "nand lib" in line and "erase" not in line), log
++    return ([int(m[1]) for m in (re.search(r"nand lib: erase block (\d+)$", line) for line in log) if m],
++            [int(m[1]) for m in (re.search(r"nand lib: raw page write block (\d+) page 0 count 64$", line) for line in log) if m])
++
++
++def sub_image_sent(log, fw):
++    image = pfw.decompress(fw[pfw.SUBCPU_START:pfw.SUBCPU_START + 0x20000], 0)[0]
++    return any(hashlib.sha256(image).hexdigest() in line for line in log)
++
++
++def boots(nand):
++    return backend.boot_nand(str(nand), BLOCKS, r"New Mode Id 1$", 30000)
++
++
++def changed(a, b):
++    return [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
++
++
++def base(tmp, fw):
++    """A NAND as the updater leaves it: SD Writer image, then one stock update."""
++    text, nand = backend.sdwriter(tmp, "sdw", pfw.sdwriter_files(fw), blocks=BLOCKS)
++    assert "complete!" in text, text[-800:]
++    log = update(tmp, nand, fw)
++    assert any("Resource Update success" in line for line in log), log[-20:]
++    got = blocks_of(nand)
++    stream = fw[pfw.CODE_START:pfw.CODE_START + 128 * BLOCK]
++    assert b"".join(got[1:129]) == stream, "blocks 1..128 are not file[0x200:0x1000200]"
++    return Path(nand)
++
++
++def case_noop(tmp, nand, fw):
++    before = blocks_of(nand)
++    log = update(tmp, nand, fw)
++    assert written(log) == ([], []), written(log)
++    assert changed(before, blocks_of(nand)) == []
++    assert sub_image_sent(log, fw), "RX113 image not sent"
++    files = sum("open A:" in line and "(create)" in line for line in log)
++    assert files > 10, "A: files not rewritten"
++    return f"no block erased or written; RX113 image sent; {files} A: files rewritten"
++
++
++def case_patch(tmp, nand, fw):
++    new = Path(os.environ["KP_UPDATE_FW"]).read_bytes() if "KP_UPDATE_FW" in os.environ else patched(fw)
++    want = [n + 1 for n in range(128) if new[0x200 + n * BLOCK:][:BLOCK] != fw[0x200 + n * BLOCK:][:BLOCK]]
++    before = blocks_of(nand)
++    log = update(tmp, nand, new)
++    assert written(log) == (want, want), (written(log), want)
++    assert changed(before, blocks_of(nand)) == want
++    assert boots(nand), "the patched firmware does not boot"
++    log = update(tmp, nand, fw)   # started from the patched firmware
++    assert written(log) == (want, want), (written(log), want)
++    assert changed(before, blocks_of(nand)) == []
++    assert boots(nand), "stock does not boot after the way back"
++    return f"blocks {want} rewritten, boots; stock over it restores every byte, boots"
++
++
++def case_bad_sum(tmp, nand, fw):
++    data = bytearray(patched(fw))
++    data[FOOTER_FIX] ^= 1
++    before = blocks_of(nand)
++    log = update(tmp, nand, bytes(data))
++    assert any("FirmwareData Invalid" in line for line in log), log[-20:]
++    assert written(log) == ([], []) and not sub_image_sent(log, fw)
++    assert not any("open A:" in line and "(create)" in line for line in log)
++    assert changed(before, blocks_of(nand)) == []
++    return "refused, nothing written, nothing sent to the RX113"
++
++
++def case_bad_block(tmp, nand, fw):
++    assert NandFlash(str(nand)).program(50, 0, bytes(BLOCK))   # worn out: no longer holds its data, so the firmware must be in RAM already
++    NandFlash(str(nand), bad=[50])
++    log = update(tmp, nand, fw, boot=False)
++    got = blocks_of(nand)
++    stream = b"".join(got[1:50] + got[51:130])
++    assert stream == fw[0x200:0x200 + 128 * BLOCK], "the stream does not go around block 50"
++    assert any("Resource Update success" in line for line in log)
++    assert boots(nand), "does not boot around a bad block"
++    return f"stream goes around bad block 50 ({len(written(log)[1])} blocks written), boots"
++
++
++def case_power_cut(tmp, nand, fw):
++    update(tmp, nand, patched(fw), stop=r"nand lib: erase block [1-9]")
++    log = subprocess.run([str(QEMU), "-M", "kp,boot-nand=on", "-global", f"kp-nandc.file={nand}", "-display", "none",
++                          "-monitor", "none", "-serial", "null"], capture_output=True, text=True, timeout=60).stderr
++    assert "does not decode" in log, "the boot ROM model took a stream with an erased block: " + log[-500:]
++    return "power lost after one block's erase: does not boot, so the updater cannot run again"
++
++
++CASES = {name[5:].replace("_", "-"): fn for name, fn in list(globals().items()) if name.startswith("case_")}
++
++
++def main(argv):
++    if not QEMU.exists():
++        print(f"skip: {QEMU} is missing (tools/qemu/build.sh)")
++        return 0
++    fw = (ROOT / "download/fwdc232b.bin").read_bytes()
++    with tempfile.TemporaryDirectory() as tmp:
++        if "KP_UPDATE_BASE" in os.environ:   # one case, in a child of the run below
++            nand = Path(shutil.copy(os.environ["KP_UPDATE_BASE"], tmp))
++            print(f"ok {argv[0]}: {CASES[argv[0]](tmp, nand, fw)}")
++            return 0
++        nand = base(tmp, fw)
++        names, bad = argv or list(CASES), []
++        env = {**os.environ, "KP_UPDATE_BASE": str(nand)}
++        runs = [(n, subprocess.Popen([sys.executable, "-I", __file__, n], env=env, stdout=subprocess.PIPE,
++                                     stderr=subprocess.STDOUT, text=True)) for n in names]
++        for name, run in runs:
++            out = run.communicate(timeout=300)[0]
++            print(out[-3000:].strip())
++            bad += [name] if run.returncode else []
++    print("FAILED: " + " ".join(bad) if bad else "ok")
++    return 1 if bad else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
