@@ -29,6 +29,8 @@ a power cycle: [sinu0/pentax-kp-fw](https://github.com/sinu0/pentax-kp-fw), or [
 - [docs/update-process.md](docs/update-process.md): what the camera does after you press Start
 - [docs/boot-and-recovery.md](docs/boot-and-recovery.md): the boot chain and every recovery idea so far
 - [docs/processors.md](docs/processors.md): the two cores, the image hardware, and the accelerator chip (PPU)
+- [docs/caches-and-memory.md](docs/caches-and-memory.md): what is cached, the slow L2, and what that means for picture code
+- [docs/image-unit.md](docs/image-unit.md): the unit for curves and matrices, its firmware calls and its speed
 - [docs/k10d.md](docs/k10d.md): what carries over from the K10D firmware work
 - [tools/kpfwcheck.py](tools/kpfwcheck.py): checks an update file and lists the flash blocks it would change
 - [emulator/](emulator/): run the update in an emulator
