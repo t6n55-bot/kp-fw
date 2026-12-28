@@ -40,6 +40,45 @@ The firmware calls it PPU. It is a separate chip between the image sensor and th
 On the K-1 II the commands to the PPU at ISO 400 and 6400 differ only in the gain, while ELA and SPR in the main chip
 run from ISO 3200 (emulator, K-1 II). So the PPU is not the only place where noise is reduced.
 
+### How the chip is controlled (no code or picture path)
+
+Every PPU sub-block is configured the same way (code, decompiled). Each driver holds a shadow register image in RAM
+and writes the whole image to the chip as one SPI+DMA packet; there is no separate per-register bus transaction and no
+free-form command stream.
+
+- The flush builds an 8-byte header (`00 00 60 01 ...`) followed by the register image (PDSP: `0x8a2` bytes), takes two
+  buffers from the PPU memory pool, and queues it on `PPUControlSpiDriver`. A flag bit (`0x100`) chooses wait or
+  fire-and-forget.
+- The payloads are register/table images of at most a few KB (PDSP `0x8a2` bytes; the SDP defect table up to `0xc000`
+  bytes). There is no channel that sends an image **frame** from the main chip into the PPU, and the only image output
+  (`PPU_LVDSTX`) goes toward the main chip. So the PPU cannot be used as a memory-to-memory image engine: its one data
+  input is the physical sensor link.
+- No path downloads code to the chip, and the update file carries no PPU firmware (above). The only free-form access is
+  the debug *write/burst-write PPU register* commands (around `0x40A4D5xx`), which poke individual registers over the
+  same SPI driver — register access, not code. If the part is an FPGA, its bitstream does not arrive over this path.
+
+The main chip's own image unit (IIP) is the only memory-to-memory accelerator available to code (curves and matrices,
+no 3D LUT).
+
+### The PDSP sub-block
+
+PDSP is a spatial block inside the PPU, driven by `PPUControlPdspRegDriver` and `PDSPTuningService`
+(`PDSPTuningService.cpp`). Its whole state is the `0x8a2`-byte register image at driver offset `+0xa8`, flushed in one
+packet. `PDSPTuningService::UpdateParameter` (`0x4033baac`) fills it from one parameter blob in three parts:
+
+| Part | Writer | Shape |
+|---|---|---|
+| **Filter** (`blob+0x04`) | `0x4033b988` | 5 header u16 + a 9-tap u16 kernel + 1 byte + a 32-tap u16 kernel + 1 u16 |
+| **Mesh** (`blob+0x66`) | `0x4033b580` | enable flags + 4 u16 params + **600 × u16** grid values |
+| **Pos** (`blob+0x522`) | `0x4033b68c` | 3 u16 header + 16 rows × 13 entries + a 256-entry coefficient table |
+
+A full update writes all three and flushes (`0x403d9040`, selector `0x101`); a mesh-only fast path flushes with
+`0x403d94b0`. The block is re-flushed about twice per live-view half-press, exposes a readable `AFADSET` ("AF A/D set")
+register (`PPUCapturePdspDriver`, `0x404d8e34`), and has a `DISABLE_PPU_PDSP` debug switch. A mesh grid plus a position
+table and resampling-filter kernels, re-tuned during AF on the sensor side, reads as a position-dependent spatial
+warp / resampling stage (geometric or distortion-style correction coupled to AF windowing). The layout is confirmed;
+the exact purpose is inferred.
+
 ### Which chip is it?
 
 - **Photos.** Ricoh's picture of the K-1 II board shows a second chip marked only "PENTAX" next to PRIME IV
