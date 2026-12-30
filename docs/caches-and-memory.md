@@ -67,6 +67,24 @@ order do not get there. Code and small data, which the firmware keeps in it, do.
 These take the firmware's lock for the controller. `0x4031246C` and `0x403124A0` do the first two without the lock: another task
 may then reach the controller in the middle of the work. Use the versions with the lock (code).
 
+### What can happen without the lock
+
+The versions with the lock work on one of the 8 ways at a time. For each they switch interrupts off, take the hardware lock at `0xFFF50200`
+(`0x40748EB8`), wait until the controller is done, and release it (`0x40748EBC`) (code).
+
+With apps that used the versions without the lock, a task of the *firmware* stopped with a data abort, in two cases (camera):
+
+| What | Value |
+|---|---|
+| Tasks | `UiService`, `AppSwitcher` |
+| Address | `0x403421C0`, the routine that releases the hardware lock |
+| Call stack | reading the NAND (`0x4062B558`, `0x4062ADE0`) |
+| `DFSR` | `0x1C06`: imprecise external abort on a write |
+
+"Imprecise" means that the address only shows where the error was noticed, and that `DFAR` says nothing. The likely cause: the
+other task reached the controller while it was still cleaning a way, and got a bus error (guess). That the versions with the lock cure it is
+not shown. The emulator's L2 controller does nothing, so the error cannot appear there.
+
 ## Timers
 
 - The A9 global timer at `0xF8100200` stands still (camera).
