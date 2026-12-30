@@ -4,6 +4,35 @@ How core 0 ("DspCore", the one with the menus and the image pipeline, see [proce
 memory, and why its L2 cache is little help for pictures. Marks as in the [README](../README.md): code, emulator,
 camera, guess. Addresses are for firmware 1.31.
 
+## How much memory
+
+| Memory | Size | Source |
+|---|---|---|
+| Main RAM, `0x40000000`-`0x7fffffff` | 1 GB | page table: camera; memory pools: code |
+| On-chip RAM at `0x01000000` | 1 MB mapped, the real size is not known | camera; that it is on the chip: guess |
+| NAND flash, slot for the compressed firmware | 16 MB | code |
+| NAND flash, total | 128 MB: 1024 blocks of 128 KB. The first 192 are kept for the firmware, 832 (104 MB) hold the file systems | size of the file system area: camera; the 192: code |
+
+Most of the main RAM is divided into 11 memory pools (code, emulator):
+
+| Pool | Name | Range | Size |
+|---|---|---|---|
+| 0 | `IMAGE` | `0x44CC0000`-`0x7FF9FFFF` | 946.88 MB |
+| 1 | `PPU` | `0x44CA0000`-`0x44CBFFFF` | 0.12 MB |
+| 2 | `IQ` | `0x44BA0000`-`0x44C9FFFF` | 1 MB |
+| 3 | `FACEDETECT` | `0x447A0000`-`0x44B9FFFF` | 4 MB |
+| 4 | `CAPTURERECIPE` | `0x43FA0000`-`0x4479FFFF` | 8 MB |
+| 5 | `WLAN` | `0x436A0000`-`0x43F9FFFF` | 9 MB |
+| 6 | `USB` | `0x43620000`-`0x4369FFFF` | 0.5 MB |
+| 7 | `FILE` | `0x432A0000`-`0x4361FFFF` | 3.5 MB |
+| 8 | `AUDIO` | `0x43220000`-`0x4329FFFF` | 0.5 MB |
+| 9 | `NEWOPERATOR` | `0x42A20000`-`0x4321FFFF` | 8 MB |
+| 10 | `SYSTEM` | `0x42920000`-`0x42A1FFFF` | 1 MB |
+
+- In live view about 583 MB of the `IMAGE` pool is free (emulator).
+- No fixed address in it is safe: after a change from movie to live view the firmware also uses the low part of the pool
+  (emulator). Get memory from the pool with `MemoryPool::Alloc_2` (`0x4073D680`).
+
 ## Page table
 
 | Memory | Entry | Meaning |

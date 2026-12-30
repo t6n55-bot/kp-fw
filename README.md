@@ -29,7 +29,7 @@ a power cycle: [sinu0/pentax-kp-fw](https://github.com/sinu0/pentax-kp-fw), or [
 - [docs/update-process.md](docs/update-process.md): what the camera does after you press Start
 - [docs/boot-and-recovery.md](docs/boot-and-recovery.md): the boot chain and every recovery idea so far
 - [docs/processors.md](docs/processors.md): the two cores, the image hardware, and the accelerator chip (PPU)
-- [docs/caches-and-memory.md](docs/caches-and-memory.md): what is cached, the slow L2, and what that means for picture code
+- [docs/caches-and-memory.md](docs/caches-and-memory.md): how much memory there is, what is cached, the slow L2, and what that means for picture code
 - [docs/lut-speed.md](docs/lut-speed.md): applying a 3D LUT faster: what helped, what did not, with times
 - [docs/image-unit.md](docs/image-unit.md): the unit for curves and matrices, its firmware calls and its speed
 - [docs/raw-development.md](docs/raw-development.md): how the camera develops a RAW file into a JPEG
@@ -37,6 +37,21 @@ a power cycle: [sinu0/pentax-kp-fw](https://github.com/sinu0/pentax-kp-fw), or [
 - [docs/k10d.md](docs/k10d.md): what carries over from the K10D firmware work
 - [tools/kpfwcheck.py](tools/kpfwcheck.py): checks an update file and lists the flash blocks it would change
 - [emulator/](emulator/): run the update in an emulator
+
+## Further reading
+
+[sinu0/pentax-kp-fw](https://github.com/sinu0/pentax-kp-fw) has much more about firmware 1.31. These documents are sinu0's work and are not repeated here:
+
+- [Autofocus](https://github.com/sinu0/pentax-kp-fw/blob/master/docs/af.md): phase and contrast autofocus and their parameters
+- [Temperature](https://github.com/sinu0/pentax-kp-fw/blob/master/docs/temperature.md): sensors, warnings and the overheating shutdown
+- [Movie bitrate](https://github.com/sinu0/pentax-kp-fw/blob/master/docs/bitrate.md): bitrates and recording limits
+- [Icons](https://github.com/sinu0/pentax-kp-fw/blob/master/docs/icons.md): the icon format and how to replace one
+- [RX113](https://github.com/sinu0/pentax-kp-fw/blob/master/docs/rx113-boot.md): what the power and I/O chip does at start
+- [SD Writer](https://github.com/sinu0/pentax-kp-fw/blob/master/docs/sdwriter.md): the factory program that writes the flash
+- [Settings](https://github.com/sinu0/pentax-kp-fw/blob/master/docs/sysparam.md): `SYSPARAM.TXT` and the settings store
+- [Menu map](https://github.com/sinu0/pentax-kp-fw/blob/master/docs/menu-map.md): the camera's menu pages
+- [USB commands](https://github.com/sinu0/pentax-kp-fw/blob/master/docs/ptp-vendor-ops.md): Pentax's own PTP operations
+- [Hardware memory map](https://github.com/sinu0/pentax-kp-fw/blob/master/docs/mmio.md): addresses of the peripherals
 
 ## Check a file
 

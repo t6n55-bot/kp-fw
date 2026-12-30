@@ -34,11 +34,28 @@ There is no signature and no version check, so an older or equal version is acce
 
 - **Whether the main firmware can be unpacked.** A damaged stream with a correct sum is accepted, written, and
   then fails at the next start. This is the most dangerous gap for anyone who changes a file.
-- The word at `0x38`. Its algorithm is unknown. The updater does not read it and the header is not written to flash.
+- The word at `0x38`. The updater does not read it and the header is not written to flash. It is the byte sum of the unpacked
+  main firmware from offset `0x300000` on, plus `0xff` x `0x2ffff8`. The formula was found by fitting; it matches Ricoh's file.
 
 ## Changing bytes without changing the structure
 
-About 13 % of the unpacked main firmware is stored as plain bytes in the stream. Changing only such bytes, then the
-checksum word, keeps every length and copy command as Ricoh wrote it. That avoids one unknown: whether the hardware decoder
-accepts streams from another packer. A changed byte that is copied later in the stream changes there too, so always
-unpack the result and compare.
+About 13 % of the unpacked main firmware (2 655 353 of 19 922 920 bytes) is stored as plain bytes in the stream, called
+literals. The rest is produced by copy commands. Changing only literals, then the checksum word, keeps every length and copy
+command as Ricoh wrote it. That avoids one unknown: whether the hardware decoder accepts streams from another packer.
+
+How to do it:
+
+1. Unpack the stream and note for each byte which literal it came from, or that a copy command made it.
+2. Refuse the change if one of its bytes came from a copy command.
+3. Put the new values into the literals and unpack again. A literal that is copied later changes there too, so the result
+   must equal the wanted image everywhere. If not, refuse it.
+4. Correct the sums in the header (`0x38`, `0xa4`: byte sum of the packed stream, `0xb0`: byte sum of the first `0x100b8`
+   unpacked bytes) and the checksum word at the end. The updater only needs the last one.
+
+What fits and what does not:
+
+- Values in tables often fit. A changed colour matrix differs from Ricoh's file in 22 bytes after the header: 18 literals and
+  the 4 bytes of the checksum word. It boots in the emulator (emulator).
+- New code in empty areas does not fit: runs of zeros are copies.
+- The emulator unpacks in software. That the camera's hardware decoder accepts such a stream is likely, because its
+  structure is unchanged, but it has not been shown (guess).
