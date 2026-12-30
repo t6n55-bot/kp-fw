@@ -30,6 +30,7 @@ a power cycle: [sinu0/pentax-kp-fw](https://github.com/sinu0/pentax-kp-fw), or [
 - [docs/boot-and-recovery.md](docs/boot-and-recovery.md): the boot chain and every recovery idea so far
 - [docs/processors.md](docs/processors.md): the two cores, the image hardware, and the accelerator chip (PPU)
 - [docs/caches-and-memory.md](docs/caches-and-memory.md): what is cached, the slow L2, and what that means for picture code
+- [docs/lut-speed.md](docs/lut-speed.md): applying a 3D LUT faster: what helped, what did not, with times
 - [docs/image-unit.md](docs/image-unit.md): the unit for curves and matrices, its firmware calls and its speed
 - [docs/raw-development.md](docs/raw-development.md): how the camera develops a RAW file into a JPEG
 - [docs/gps-astrotracer.md](docs/gps-astrotracer.md): the data of the O-GPS1 and what Astrotracer does with it

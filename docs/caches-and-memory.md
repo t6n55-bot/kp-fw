@@ -107,3 +107,4 @@ not shown. The emulator's L2 controller does nothing, so the error cannot appear
 
   With grain on, 64 MB took about 3.0 s for a photo and 16 MB in bands of 8 rows about 2.6 s (camera).
 - [KPx](https://github.com/t6n55-bot/KPx) does it this way; the code is in its `agent-fast` folder.
+- What else was tried, with times: [lut-speed.md](lut-speed.md).
