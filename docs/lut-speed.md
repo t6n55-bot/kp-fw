@@ -17,6 +17,9 @@ Whole photo with LUT and strong grain, mean of five photos each (camera; the sce
 
 All three keep finished colours in a table, so that each colour is interpolated only once.
 
+Faster still, but less exact, is not to use the ARM core for the LUT at all: the camera's image unit can imitate a 3D LUT in about 0.6 s,
+where the 16 MB table takes about 1.2 s, both without grain (camera). See [image-unit.md](image-unit.md#a-3d-lut-with-the-image-unit).
+
 ## Where the time goes
 
 Each step alone, for 24 megapixels, in a test app (camera). The app shares the core with the camera's own tasks and was
